@@ -5,3 +5,4 @@ __pycache__/
 *.log
 output/
 dev_history/
+*.png
