@@ -1,9 +1,6 @@
 # Megatron-Pipeline-Simulator
 
 ## 1. Introduction
-
-## 1. Introduction
-
 **Megatron-Pipeline-Simulator** is a lightweight, graph-based simulation framework designed to model and analyze distributed training schedules for Large Language Models (LLMs). It strictly simulates the two primary pipeline parallelism (PP) strategies supported by **Megatron-LM**, as detailed in the paper *Efficient Large-Scale Language Model Training on GPU Clusters Using Megatron-LM* ([Narayanan et al., 2021](https://dl.acm.org/doi/10.1145/3458817.3476209)):
 
 1.  **Standard 1F1B** (One-Forward-One-Backward)
