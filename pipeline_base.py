@@ -266,3 +266,55 @@ class PipelineSchedulerBase(ABC):
                 'weight': d.get('weight', 0)
             })
         return edges
+
+    
+    @abstractmethod
+    def load_durations_from_trace(self, trace_loader, stage_mapping: Optional[Dict[int, int]] = None) -> None:
+        """
+        Load forward and backward durations from trace data and rebuild DAG.
+        
+        This method updates the DAG nodes with actual durations measured from trace data.
+        Each scheduler type implements its own mapping logic from trace to simulator nodes.
+        
+        Args:
+            trace_loader: MBS_IntervalLoader instance with loaded trace data
+            stage_mapping: Optional mapping from trace stage_idx to simulator stage_id.
+                        Interpretation depends on scheduler type.
+        
+        Raises:
+            ValueError: If trace data validation fails or DAG not built
+            
+        Example:
+            >>> from trace_loader import MBS_IntervalLoader
+            >>> loader = MBS_IntervalLoader()
+            >>> loader.load_from_pp_group_paths(paths, pp_ranks)
+            >>> scheduler.build_dag()
+            >>> scheduler.load_durations_from_trace(loader)
+        """
+        pass
+
+
+    @abstractmethod
+    def _validate_trace_sequences(self, trace_loader, stage_mapping: Optional[Dict[int, int]]) -> Dict:
+        """
+        Validate that trace execution sequences match expected pattern for this scheduler type.
+        
+        Each scheduler type has its own validation logic:
+        - Standard 1F1B: validates 1:1 stage mapping and node counts
+        - VP 1F1B: validates round-robin mapping and chunk execution order
+        - Other schedulers: implement their own validation rules
+        
+        Args:
+            trace_loader: MBS_IntervalLoader with trace data
+            stage_mapping: Mapping from trace stage to simulator stage (can be None)
+            
+        Returns:
+            Dict with validation results:
+            {
+                'is_valid': bool,
+                'errors': List[str],
+                'warnings': List[str],
+                'stage_stats': Dict (optional, scheduler-specific)
+            }
+        """
+        pass
