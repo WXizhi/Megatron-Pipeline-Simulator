@@ -40,21 +40,15 @@ class Node:
     batch_id: int
     stage_id: int
     op_type: OpType
-    duration: float
+    duration: float   # unit: ns
     device_id: int
-    start_time: float = 0.0
-    end_time: float = 0.0
-    custom_duration: Optional[float] = None
+    start_time_ns: float = 0.0
+    end_time_ns: float = 0.0
 
     @property
     def id(self) -> str:
         """Unique identifier for the node."""
         return f"{self.op_type.value}_s{self.stage_id}_b{self.batch_id}"
-    
-    @property
-    def active_duration(self) -> float:
-        """Returns custom duration if set, otherwise default duration."""
-        return self.custom_duration if self.custom_duration is not None else self.duration
 
 @dataclass
 class DeviceQueue:
@@ -142,15 +136,14 @@ class PipelineSchedulerBase(ABC):
             node = self.nodes[nid]
             preds = list(self.graph.predecessors(nid))
             
-            # Start time is determined by the latest finishing predecessor + edge latency
             max_prev = 0.0
             for pid in preds:
                 pred_node = self.nodes[pid]
                 weight = self.graph.edges[pid, nid].get('weight', 0.0)
-                max_prev = max(max_prev, pred_node.end_time + weight)
+                max_prev = max(max_prev, pred_node.end_time_ns + weight)
             
-            node.start_time = max_prev
-            node.end_time = node.start_time + node.active_duration
+            node.start_time_ns = max_prev
+            node.end_time_ns = node.start_time_ns + node.duration
 
     def modify_node_duration(self, batch: int, stage: int, op_type: OpType, new_dur: float):
         """Update a single node's duration and recompute the schedule."""
@@ -159,31 +152,25 @@ class PipelineSchedulerBase(ABC):
             print(f"[Error] Node {nid} not found")
             return
         
-        print(f"[Update] Node {nid} duration: {self.nodes[nid].active_duration} -> {new_dur}")
-        self.nodes[nid].custom_duration = new_dur
+        print(f"[Update] Node {nid} duration: {self.nodes[nid].duration} -> {new_dur}")
+        self.nodes[nid].duration = new_dur
         self.recompute_schedule()
 
     def batch_modify_durations(self, updates: Dict[str, float]) -> Dict[str, Any]:
         """
         Batch update multiple node durations with a single recomputation pass.
-        Args:
-            updates: Dict mapping node_id -> new_duration
-        Returns:
-            Summary dict with makespan changes.
         """
         old_makespan = self.get_makespan()
         valid_updates = {}
         
-        # Apply updates
         for nid, new_dur in updates.items():
             if nid not in self.nodes:
                 print(f"[Warning] Skipping unknown node: {nid}")
                 continue
-            old_dur = self.nodes[nid].active_duration
-            self.nodes[nid].custom_duration = new_dur
+            old_dur = self.nodes[nid].duration
+            self.nodes[nid].duration = new_dur
             valid_updates[nid] = {'old': old_dur, 'new': new_dur}
         
-        # Recompute once
         self.recompute_schedule()
         new_makespan = self.get_makespan()
         
@@ -208,11 +195,6 @@ class PipelineSchedulerBase(ABC):
             print(f"[Error] Edge {src_id} -> {dst_id} not found")
     
     def batch_modify_edge_latencies(self, updates: Dict[Tuple[str, str], float]) -> Dict[str, Any]:
-        """
-        Batch update multiple edge latencies with a single recomputation pass.
-        Args:
-            updates: Dict mapping (src_id, dst_id) -> new_latency
-        """
         old_makespan = self.get_makespan()
         valid_updates = {}
         
@@ -238,25 +220,23 @@ class PipelineSchedulerBase(ABC):
         }
 
     def get_makespan(self) -> float:
-        """Returns the total duration of the pipeline execution."""
-        return max((n.end_time for n in self.nodes.values()), default=0.0)
+        # return ns → 改成 ms
+        return max((n.end_time_ns for n in self.nodes.values()), default=0.0) / 1e6
 
     def get_visual_nodes(self) -> Dict[int, List[Dict]]:
-        """Export node data grouped by device for visualization."""
         data = {d: [] for d in range(self.config.num_devices)}
         for node in self.nodes.values():
             data[node.device_id].append({
                 'id': node.id,
                 'text': f"S{node.stage_id} B{node.batch_id}",
                 'type': node.op_type.value,
-                'start': node.start_time,
-                'duration': node.active_duration,
+                'start': node.start_time_ns / 1e6,
+                'duration': node.duration / 1e6,
                 'stage_id': node.stage_id
             })
         return data
 
     def get_visual_edges(self) -> List[Dict]:
-        """Export edge data for visualization."""
         edges = []
         for u, v, d in self.graph.edges(data=True):
             edges.append({
@@ -267,54 +247,11 @@ class PipelineSchedulerBase(ABC):
             })
         return edges
 
-    
     @abstractmethod
     def load_durations_from_trace(self, trace_loader, stage_mapping: Optional[Dict[int, int]] = None) -> None:
-        """
-        Load forward and backward durations from trace data and rebuild DAG.
-        
-        This method updates the DAG nodes with actual durations measured from trace data.
-        Each scheduler type implements its own mapping logic from trace to simulator nodes.
-        
-        Args:
-            trace_loader: MBS_IntervalLoader instance with loaded trace data
-            stage_mapping: Optional mapping from trace stage_idx to simulator stage_id.
-                        Interpretation depends on scheduler type.
-        
-        Raises:
-            ValueError: If trace data validation fails or DAG not built
-            
-        Example:
-            >>> from trace_loader import MBS_IntervalLoader
-            >>> loader = MBS_IntervalLoader()
-            >>> loader.load_from_pp_group_paths(paths, pp_ranks)
-            >>> scheduler.build_dag()
-            >>> scheduler.load_durations_from_trace(loader)
-        """
         pass
-
 
     @abstractmethod
     def _validate_trace_sequences(self, trace_loader, stage_mapping: Optional[Dict[int, int]]) -> Dict:
-        """
-        Validate that trace execution sequences match expected pattern for this scheduler type.
-        
-        Each scheduler type has its own validation logic:
-        - Standard 1F1B: validates 1:1 stage mapping and node counts
-        - VP 1F1B: validates round-robin mapping and chunk execution order
-        - Other schedulers: implement their own validation rules
-        
-        Args:
-            trace_loader: MBS_IntervalLoader with trace data
-            stage_mapping: Mapping from trace stage to simulator stage (can be None)
-            
-        Returns:
-            Dict with validation results:
-            {
-                'is_valid': bool,
-                'errors': List[str],
-                'warnings': List[str],
-                'stage_stats': Dict (optional, scheduler-specific)
-            }
-        """
         pass
+

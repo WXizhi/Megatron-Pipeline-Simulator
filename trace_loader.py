@@ -280,28 +280,28 @@ class MBS_IntervalLoader:
         return self.node_overlap_ratio.get(node_id, 0.0)
 
     def get_fwd_duration(self, stage_idx: int, mbs_id: int) -> Optional[float]:
-        """Get forward duration in milliseconds (simulator interface compatibility)."""
+        """Get forward duration in nanoseconds."""
         node_id = f"F_{stage_idx}_{mbs_id}"
         duration_ns = self.get_node_duration(node_id)
-        return duration_ns / 1e6 if duration_ns else None
+        return duration_ns if duration_ns else None
 
     def get_bwd_duration(self, stage_idx: int, mbs_id: int) -> Optional[float]:
-        """Get backward duration in milliseconds (simulator interface compatibility)."""
+        """Get backward duration in nanoseconds."""
         node_id = f"B_{stage_idx}_{mbs_id}"
         duration_ns = self.get_node_duration(node_id)
-        return duration_ns / 1e6 if duration_ns else None
+        return duration_ns if duration_ns else None
 
     def get_avg_fwd_duration(self, stage_idx: int) -> float:
-        """Get average forward duration in milliseconds."""
-        durations = [self.get_fwd_duration(stage_idx, mb) for mb in range(self.num_microbatches)]
-        valid_durations = [d for d in durations if d is not None]
-        return sum(valid_durations) / len(valid_durations) if valid_durations else 0.0
+        """Get average forward duration in milliseconds (for display)."""
+        durations_ns = [self.get_fwd_duration(stage_idx, mb) for mb in range(self.num_microbatches)]
+        valid = [d for d in durations_ns if d is not None]
+        return (sum(valid) / len(valid) / 1e6) if valid else 0.0
 
     def get_avg_bwd_duration(self, stage_idx: int) -> float:
-        """Get average backward duration in milliseconds."""
-        durations = [self.get_bwd_duration(stage_idx, mb) for mb in range(self.num_microbatches)]
-        valid_durations = [d for d in durations if d is not None]
-        return sum(valid_durations) / len(valid_durations) if valid_durations else 0.0
+        """Get average backward duration in milliseconds (for display)."""
+        durations_ns = [self.get_bwd_duration(stage_idx, mb) for mb in range(self.num_microbatches)]
+        valid = [d for d in durations_ns if d is not None]
+        return (sum(valid) / len(valid) / 1e6) if valid else 0.0
 
     def get_comp_ratio(self, stage_idx: int) -> float:
         """Get average computation ratio for a stage."""

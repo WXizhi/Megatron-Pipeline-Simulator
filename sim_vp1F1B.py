@@ -150,107 +150,186 @@ class VirtualPipeline1F1BScheduler(PipelineSchedulerBase):
             raise ValueError("MBS_IntervalLoader not loaded")
         if not hasattr(self, 'graph') or not self.graph:
             raise RuntimeError("DAG must be built before loading trace durations")
+
         if stage_mapping is None:
             stage_mapping = self._build_vp_stage_mapping(trace_loader)
+
         for trace_rank, virtual_stages in stage_mapping.items():
             for vs in virtual_stages:
                 if vs >= self.config.num_stages:
                     raise ValueError(f"Invalid stage mapping: {vs} >= {self.config.num_stages}")
+
         logical_num_mbs = trace_loader.num_microbatches
         if self.config.num_microbatches != logical_num_mbs:
             self.config.num_microbatches = logical_num_mbs
             self.vp_config.num_microbatches = logical_num_mbs
             self.build_dag()
+
         execution_order_cache = {}
         table = self._get_schedule_table()
         for trace_rank in stage_mapping.keys():
             warmup = self._get_warmup_count(trace_rank)
             order = self._convert_to_execution_order(warmup, table)
             execution_order_cache[trace_rank] = self._build_execution_sequence_from_order(order, table)
+
         trace_ops_by_rank = {rank: {'F': [], 'B': []} for rank in stage_mapping.keys()}
+
         for node_id, (start_ns, end_ns) in trace_loader.node_intervals.items():
             parts = node_id.split('_')
             if len(parts) != 3:
                 continue
+
             phase, rank_str, trace_mb_str = parts
             rank = int(rank_str)
+
             if rank not in trace_ops_by_rank:
                 continue
-            trace_ops_by_rank[rank][phase].append({'node_id': node_id, 'start_ns': start_ns, 'end_ns': end_ns, 'duration_ns': end_ns - start_ns, 'trace_mb': int(trace_mb_str)})
+
+            trace_ops_by_rank[rank][phase].append({
+                'node_id': node_id,
+                'start_ns': start_ns,
+                'end_ns': end_ns,
+                'duration_ns': end_ns - start_ns,
+                'trace_mb': int(trace_mb_str)
+            })
+
         for rank_ops in trace_ops_by_rank.values():
             rank_ops['F'].sort(key=lambda x: x['start_ns'])
             rank_ops['B'].sort(key=lambda x: x['start_ns'])
+
         nodes_updated = 0
+
         for trace_rank, virtual_stages in stage_mapping.items():
             execution_sequence = execution_order_cache[trace_rank]
             rank_ops = trace_ops_by_rank[trace_rank]
+
+            # Forward
             for exec_idx, (logical_mb, chunk_idx) in enumerate(execution_sequence['forward']):
                 if exec_idx >= len(rank_ops['F']):
                     break
+
                 op = rank_ops['F'][exec_idx]
                 virtual_stage = virtual_stages[chunk_idx]
                 sim_node_id = self.get_node_id(virtual_stage, logical_mb, OpType.FORWARD)
+
                 if sim_node_id not in self.nodes:
                     continue
+
                 node = self.nodes[sim_node_id]
-                node.custom_duration = op['duration_ns'] / 1e6
+
+                node.duration = op['duration_ns']
+                node.start_time_ns = op['start_ns']
+                node.end_time_ns = op['end_ns']
+
                 node.trace_start_time_ns = op['start_ns']
                 node.trace_end_time_ns = op['end_ns']
                 node.comp_ratio = trace_loader.node_comp_ratio.get(op['node_id'], 1.0)
                 node.comm_comp_overlap_ratio = trace_loader.node_overlap_ratio.get(op['node_id'], 0.0)
+
                 nodes_updated += 1
+
+            # Backward
             for exec_idx, (logical_mb, chunk_idx) in enumerate(execution_sequence['backward']):
                 if exec_idx >= len(rank_ops['B']):
                     break
+
                 op = rank_ops['B'][exec_idx]
                 virtual_stage = virtual_stages[chunk_idx]
                 sim_node_id = self.get_node_id(virtual_stage, logical_mb, OpType.BACKWARD)
+
                 if sim_node_id not in self.nodes:
                     continue
+
                 node = self.nodes[sim_node_id]
-                node.custom_duration = op['duration_ns'] / 1e6
+
+                node.duration = op['duration_ns']
+                node.start_time_ns = op['start_ns']
+                node.end_time_ns = op['end_ns']
+
                 node.trace_start_time_ns = op['start_ns']
                 node.trace_end_time_ns = op['end_ns']
                 node.comp_ratio = trace_loader.node_comp_ratio.get(op['node_id'], 1.0)
                 node.comm_comp_overlap_ratio = trace_loader.node_overlap_ratio.get(op['node_id'], 0.0)
+
                 nodes_updated += 1
+
         if nodes_updated == 0:
             raise ValueError("No matching nodes found between trace data and DAG")
+
         validation_result = self._validate_trace_sequences(trace_loader, stage_mapping)
         if not validation_result['is_valid']:
             raise ValueError("Trace loading validation failed - not all nodes have durations")
+
         self.recompute_schedule()
 
     def _validate_trace_sequences(self, trace_loader, stage_mapping: Dict[int, List[int]]) -> Dict:
-        """Validate that all nodes in the DAG have been assigned trace durations."""
         total_nodes = len(self.nodes)
-        nodes_with_duration = sum(1 for n in self.nodes.values() if n.custom_duration is not None)
-        nodes_without_duration = [nid for nid, n in self.nodes.items() if n.custom_duration is None]
-        missing_trace_metadata = [nid for nid, n in self.nodes.items() if not hasattr(n, 'trace_start_time_ns') or not hasattr(n, 'trace_end_time_ns')]
-        invalid_durations = [f"{nid}: duration={n.custom_duration}" for nid, n in self.nodes.items() if n.custom_duration is not None and n.custom_duration <= 0]
+
+        nodes_with_duration = sum(1 for n in self.nodes.values() if n.duration is not None)
+        nodes_without_duration = [nid for nid, n in self.nodes.items() if n.duration is None]
+
+        missing_trace_metadata = [
+            nid for nid, n in self.nodes.items()
+            if not hasattr(n, 'trace_start_time_ns') or not hasattr(n, 'trace_end_time_ns')
+        ]
+
+        invalid_durations = [
+            f"{nid}: duration={n.duration}"
+            for nid, n in self.nodes.items()
+            if n.duration is not None and n.duration <= 0
+        ]
+
         expected_nodes_per_device = self.config.num_microbatches * self.vp_config.num_stages_per_device * 2
         expected_total_nodes = expected_nodes_per_device * self.config.num_devices
+
         device_coverage = {}
         for trace_rank, virtual_stages in stage_mapping.items():
             device_nodes = [nid for nid, n in self.nodes.items() if n.stage_id in virtual_stages]
-            device_nodes_with_duration = [nid for nid in device_nodes if self.nodes[nid].custom_duration is not None]
-            device_coverage[trace_rank] = {'total': len(device_nodes), 'with_duration': len(device_nodes_with_duration), 'coverage': len(device_nodes_with_duration) / len(device_nodes) if device_nodes else 0}
+            device_nodes_with_duration = [nid for nid in device_nodes if self.nodes[nid].duration is not None]
+
+            device_coverage[trace_rank] = {
+                'total': len(device_nodes),
+                'with_duration': len(device_nodes_with_duration),
+                'coverage': len(device_nodes_with_duration) / len(device_nodes) if device_nodes else 0
+            }
+
         errors = []
         warnings = []
+
         if total_nodes != expected_total_nodes:
             warnings.append(f"Total nodes ({total_nodes}) != expected ({expected_total_nodes})")
+
         if nodes_without_duration:
-            errors.append(f"{len(nodes_without_duration)} nodes missing custom_duration")
+            errors.append(f"{len(nodes_without_duration)} nodes missing duration")
+
         if missing_trace_metadata:
             warnings.append(f"{len(missing_trace_metadata)} nodes missing trace metadata")
+
         if invalid_durations:
             errors.append(f"{len(invalid_durations)} nodes have invalid durations")
             errors.extend(invalid_durations[:5])
+
         for trace_rank, coverage in device_coverage.items():
             if coverage['coverage'] < 1.0:
-                errors.append(f"Device {trace_rank}: only {coverage['coverage']*100:.1f}% nodes have durations ({coverage['with_duration']}/{coverage['total']})")
+                errors.append(
+                    f"Device {trace_rank}: only {coverage['coverage']*100:.1f}% nodes have durations "
+                    f"({coverage['with_duration']}/{coverage['total']})"
+                )
+
         is_valid = len(errors) == 0 and nodes_with_duration == total_nodes
-        return {'is_valid': is_valid, 'errors': errors, 'warnings': warnings, 'total_nodes': total_nodes, 'nodes_with_duration': nodes_with_duration, 'nodes_without_duration': nodes_without_duration, 'missing_nodes': set(nodes_without_duration), 'device_coverage': device_coverage, 'expected_total_nodes': expected_total_nodes}
+
+        return {
+            'is_valid': is_valid,
+            'errors': errors,
+            'warnings': warnings,
+            'total_nodes': total_nodes,
+            'nodes_with_duration': nodes_with_duration,
+            'nodes_without_duration': nodes_without_duration,
+            'missing_nodes': set(nodes_without_duration),
+            'device_coverage': device_coverage,
+            'expected_total_nodes': expected_total_nodes
+        }
+
 
     def _build_execution_sequence_from_order(self, order: List[int], table: List[Tuple[int, int]]) -> Dict[str, List[Tuple[int, int]]]:
         """Build execution sequence from order list, matching build_dag logic exactly."""
