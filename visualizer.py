@@ -13,7 +13,7 @@ class PipelineVisualizer:
         self.is_vp = hasattr(self.config, 'num_stages_per_device')
         self.vp_fwd_colors = ["#0a5aff", "#4c88ff", "#7aa7ff", "#a8c5ff", "#d6e4ff"]
         self.vp_bwd_colors = ["#f47b00", "#ffa952", "#ffc78e", "#ffe6cc"]
-        self.std_fwd_color = self.vp_fwd_colors[1] 
+        self.std_fwd_color = self.vp_fwd_colors[1]
         self.std_bwd_color = self.vp_bwd_colors[1]
 
     def _get_color(self, op_type: str, stage_id: int):
@@ -48,7 +48,7 @@ class PipelineVisualizer:
 
     def _setup_figure(self, max_width_inch: float = 200.0, target_width_inch: float = 80.0):
         num_devs = self.config.num_devices
-        makespan = self.scheduler.get_makespan()
+        makespan = self.scheduler.get_makespan_ms()
         avg_dur = self._calculate_avg_duration()
         height_inch = max(5, num_devs * 1.2) + 1
         target_rect_width_inch = 0.15
@@ -111,7 +111,7 @@ class PipelineVisualizer:
         ax.legend(handles=legend_elements, bbox_to_anchor=(1.01, 1), loc='upper left', borderaxespad=0., framealpha=0.9, fontsize=8).set_zorder(100)
 
     def draw_gantt(self, filename: str, title: str = "Pipeline Gantt Chart", max_width_inch: float = 200.0, target_width_inch: float = 80.0):
-        makespan = self.scheduler.get_makespan()
+        makespan = self.scheduler.get_makespan_ms()
         fig, ax, width_inch, height_inch, scale_factor = self._setup_figure(max_width_inch, target_width_inch)
         self._draw_nodes(ax, makespan, scale_factor)
         self._setup_layout(ax, title, makespan, with_edges=False)
@@ -120,22 +120,31 @@ class PipelineVisualizer:
         plt.close()
 
     def draw_dag(self, filename: str, title: str = "Pipeline DAG", max_width_inch: float = 200.0, target_width_inch: float = 80.0):
-        makespan = self.scheduler.get_makespan()
+        SEQ_RAD = 0.25
+        makespan = self.scheduler.get_makespan_ms()
         fig, ax, width_inch, height_inch, scale_factor = self._setup_figure(max_width_inch, target_width_inch)
         node_centers = self._draw_nodes(ax, makespan, scale_factor)
         edges = self.scheduler.get_visual_edges()
-        style_map = {DepType.DATA: {'c': 'blue', 'ls': '-', 'alpha': 0.8, 'rad': 0.0, 'w': 1.5}, DepType.GRAD: {'c': 'red', 'ls': '-', 'alpha': 0.8, 'rad': 0.0, 'w': 1.5}, DepType.SEQ: {'c': 'green', 'ls': '--', 'alpha': 0.5, 'rad': 0.3, 'w': 1.0}}
+        style_map = {
+            DepType.DATA: {'c': 'blue',  'ls': '-',  'alpha': 0.8, 'rad': 0.0,     'w': 1.5},
+            DepType.GRAD: {'c': 'red',   'ls': '-',  'alpha': 0.8, 'rad': 0.0,     'w': 1.5},
+            DepType.SEQ:  {'c': 'green', 'ls': '--', 'alpha': 0.5, 'rad': SEQ_RAD, 'w': 0.8},
+        }
         for edge in edges:
             u, v = edge['src'].id, edge['dst'].id
             if u not in node_centers or v not in node_centers:
                 continue
             src_pos, dst_pos = node_centers[u], node_centers[v]
-            st = style_map.get(edge['type'], style_map[DepType.DATA])
+            st = style_map.get(edge['type'], style_map[DepType.DATA]).copy()
             if edge['type'] == DepType.DATA and edge['src'].stage_id == edge['dst'].stage_id:
-                st = st.copy()
                 st['c'] = 'gray'
                 st['ls'] = ':'
-            ax.annotate('', xy=dst_pos, xytext=src_pos, arrowprops=dict(arrowstyle='->', color=st['c'], linestyle=st['ls'], linewidth=st['w'], alpha=st['alpha'], connectionstyle=f"arc3,rad={st['rad']}"), zorder=30)
+            arrowstyle = '->, head_width=0.15, head_length=0.2' if edge['type'] == DepType.SEQ else '->'
+            ax.annotate('', xy=dst_pos, xytext=src_pos,
+                        arrowprops=dict(arrowstyle=arrowstyle, color=st['c'], linestyle=st['ls'],
+                                        linewidth=st['w'], alpha=st['alpha'],
+                                        connectionstyle=f"arc3,rad={st['rad']}"),
+                        zorder=30)
         self._setup_layout(ax, title, makespan, with_edges=True)
         plt.tight_layout(rect=[0, 0, 0.85, 1])
         plt.savefig(filename, dpi=200, bbox_inches='tight')

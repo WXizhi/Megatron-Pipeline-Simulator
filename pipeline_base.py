@@ -25,9 +25,8 @@ class ScheduleConfig:
     fwd_dur: float = 1.0
     bwd_dur: float = 2.0
     comm_latency: float = 0.0
-    
+
     def __post_init__(self):
-        # Base validation
         assert self.num_devices > 0, "num_devices must be positive"
         assert self.num_stages > 0, "num_stages must be positive"
 
@@ -47,7 +46,6 @@ class Node:
 
     @property
     def id(self) -> str:
-        """Unique identifier for the node."""
         return f"{self.op_type.value}_s{self.stage_id}_b{self.batch_id}"
 
 @dataclass
@@ -68,7 +66,7 @@ class PipelineSchedulerBase(ABC):
     Abstract base class for pipeline scheduling.
     Handles graph construction, dependency management, and schedule computation.
     """
-    
+
     def __init__(self, config: ScheduleConfig):
         self.config = config
         self.graph = nx.DiGraph()
@@ -79,51 +77,47 @@ class PipelineSchedulerBase(ABC):
 
     @abstractmethod
     def _validate_config(self):
-        """Subclass-specific config validation."""
         pass
 
     @abstractmethod
     def _map_stage_to_device(self, stage_id: int) -> int:
-        """Define mapping from virtual stage to physical device."""
         pass
 
     @abstractmethod
     def build_dag(self):
-        """Construct graph nodes and dependencies. Must be implemented by subclass."""
         pass
 
     def _init_topology(self):
-        """Initialize device queues based on subclass mapping logic."""
         queues = {d: [] for d in range(self.config.num_devices)}
         for s in range(self.config.num_stages):
             dev = self._map_stage_to_device(s)
             queues[dev].append(s)
-        
         for dev_id in sorted(queues.keys()):
             self.device_queues.append(DeviceQueue(dev_id, sorted(queues[dev_id])))
 
     def add_node(self, batch: int, stage: int, op_type: OpType, duration: float) -> Node:
-        """Create and register a node in the graph and device queue."""
         dev_id = self._map_stage_to_device(stage)
         node = Node(batch, stage, op_type, duration, dev_id)
-        
         self.nodes[node.id] = node
         self.graph.add_node(node.id, data=node)
         self.device_queues[dev_id].add(node)
         return node
 
     def add_dependency(self, src_id: str, dst_id: str, type: DepType, weight: float = 0.0):
-        """Add a directed edge between two nodes with optional weight (latency)."""
         if src_id in self.nodes and dst_id in self.nodes:
             self.graph.add_edge(src_id, dst_id, type=type, weight=weight)
 
     def get_node_id(self, stage: int, batch: int, op_type: OpType) -> str:
-        """Helper to generate node ID string."""
         return f"{op_type.value}_s{stage}_b{batch}"
 
     def recompute_schedule(self):
         """
         Core engine: Topological sort to calculate start/end times for all nodes.
+
+        Root nodes (no predecessors) retain whatever start_time_ns they already
+        hold — this allows inject_latencies_from_trace() to seed root nodes with
+        their trace-relative offsets before calling this method.
+        Non-root nodes are computed as  max(pred.end_time_ns + edge_weight).
         Time Complexity: O(V+E)
         """
         try:
@@ -133,36 +127,46 @@ class PipelineSchedulerBase(ABC):
             return
 
         for nid in topo_order:
-            node = self.nodes[nid]
+            node  = self.nodes[nid]
             preds = list(self.graph.predecessors(nid))
-            
+
+            if not preds:
+                # Root node: honour pre-seeded start_time_ns (may be non-zero
+                # after inject_latencies_from_trace sets relative offsets).
+                # Only update end_time_ns to be consistent with duration.
+                node.end_time_ns = node.start_time_ns + node.duration
+                continue
+
             max_prev = 0.0
             for pid in preds:
-                pred_node = self.nodes[pid]
-                weight = self.graph.edges[pid, nid].get('weight', 0.0)
-                max_prev = max(max_prev, pred_node.end_time_ns + weight)
-            
+                weight   = self.graph.edges[pid, nid].get('weight', 0.0)
+                max_prev = max(max_prev, self.nodes[pid].end_time_ns + weight)
+
             node.start_time_ns = max_prev
-            node.end_time_ns = node.start_time_ns + node.duration
+            node.end_time_ns   = node.start_time_ns + node.duration
+
+    def reset_schedule(self):
+        """
+        Reset all node start/end times to 0 and recompute from scratch.
+        Use this when you want a clean relative schedule (e.g. after build_dag).
+        """
+        for node in self.nodes.values():
+            node.start_time_ns = 0.0
+            node.end_time_ns   = 0.0
+        self.recompute_schedule()
 
     def modify_node_duration(self, batch: int, stage: int, op_type: OpType, new_dur: float):
-        """Update a single node's duration and recompute the schedule."""
         nid = self.get_node_id(stage, batch, op_type)
         if nid not in self.nodes:
             print(f"[Error] Node {nid} not found")
             return
-        
         print(f"[Update] Node {nid} duration: {self.nodes[nid].duration} -> {new_dur}")
         self.nodes[nid].duration = new_dur
         self.recompute_schedule()
 
     def batch_modify_durations(self, updates: Dict[str, float]) -> Dict[str, Any]:
-        """
-        Batch update multiple node durations with a single recomputation pass.
-        """
-        old_makespan = self.get_makespan()
+        old_makespan  = self.get_makespan_ns()
         valid_updates = {}
-        
         for nid, new_dur in updates.items():
             if nid not in self.nodes:
                 print(f"[Warning] Skipping unknown node: {nid}")
@@ -170,22 +174,18 @@ class PipelineSchedulerBase(ABC):
             old_dur = self.nodes[nid].duration
             self.nodes[nid].duration = new_dur
             valid_updates[nid] = {'old': old_dur, 'new': new_dur}
-        
         self.recompute_schedule()
-        new_makespan = self.get_makespan()
-        
+        new_makespan = self.get_makespan_ns()
         print(f"[Success] Batch updated {len(valid_updates)} nodes")
-        print(f"   Makespan: {old_makespan:.2f} -> {new_makespan:.2f} (Delta = {new_makespan - old_makespan:+.2f})")
-        
+        print(f"   Makespan: {old_makespan:.2f} ns-> {new_makespan:.2f} ns (Delta = {new_makespan - old_makespan:+.2f} ns)")
         return {
-            'old_makespan': old_makespan,
-            'new_makespan': new_makespan,
-            'delta': new_makespan - old_makespan,
-            'updated_nodes': valid_updates
+            'old_makespan':   old_makespan,
+            'new_makespan':   new_makespan,
+            'delta':          new_makespan - old_makespan,
+            'updated_nodes':  valid_updates,
         }
 
     def modify_edge_latency(self, src_id: str, dst_id: str, new_latency: float):
-        """Update a single edge latency (weight) and recompute."""
         if self.graph.has_edge(src_id, dst_id):
             old_w = self.graph.edges[src_id, dst_id].get('weight', 0.0)
             print(f"[Update] Edge Latency {src_id} -> {dst_id}: {old_w} -> {new_latency}")
@@ -193,11 +193,10 @@ class PipelineSchedulerBase(ABC):
             self.recompute_schedule()
         else:
             print(f"[Error] Edge {src_id} -> {dst_id} not found")
-    
+
     def batch_modify_edge_latencies(self, updates: Dict[Tuple[str, str], float]) -> Dict[str, Any]:
-        old_makespan = self.get_makespan()
+        old_makespan  = self.get_makespan_ns()
         valid_updates = {}
-        
         for (src_id, dst_id), new_latency in updates.items():
             if not self.graph.has_edge(src_id, dst_id):
                 print(f"[Warning] Skipping non-existent edge: {src_id} -> {dst_id}")
@@ -205,34 +204,61 @@ class PipelineSchedulerBase(ABC):
             old_latency = self.graph.edges[src_id, dst_id].get('weight', 0.0)
             self.graph.edges[src_id, dst_id]['weight'] = new_latency
             valid_updates[(src_id, dst_id)] = {'old': old_latency, 'new': new_latency}
-            
         self.recompute_schedule()
-        new_makespan = self.get_makespan()
-        
+        new_makespan = self.get_makespan_ns()
         print(f"[Success] Batch updated {len(valid_updates)} edges")
-        print(f"   Makespan: {old_makespan:.2f} -> {new_makespan:.2f} (Delta = {new_makespan - old_makespan:+.2f})")
-        
+        print(f"   Makespan: {old_makespan:.2f} ns -> {new_makespan:.2f} ns (Delta = {new_makespan - old_makespan:+.2f} ns)")
         return {
-            'old_makespan': old_makespan,
-            'new_makespan': new_makespan,
-            'delta': new_makespan - old_makespan,
-            'updated_edges': valid_updates
+            'old_makespan':   old_makespan,
+            'new_makespan':   new_makespan,
+            'delta':          new_makespan - old_makespan,
+            'updated_edges':  valid_updates,
         }
 
-    def get_makespan(self) -> float:
-        # return ns → 改成 ms
-        return max((n.end_time_ns for n in self.nodes.values()), default=0.0) / 1e6
+    def get_makespan_ms(self) -> float:
+        """
+        Returns the schedule duration (max_end - min_start) in ms.
+        Works correctly regardless of whether timestamps are absolute or relative.
+        """
+        if not self.nodes:
+            return 0.0
+        max_end   = max(n.end_time_ns   for n in self.nodes.values())
+        min_start = min(n.start_time_ns for n in self.nodes.values())
+        return (max_end - min_start) / 1e6
+
+    def get_makespan_ns(self) -> float:
+        """
+        Returns the schedule duration (max_end - min_start) in ns.
+        Works correctly regardless of whether timestamps are absolute or relative.
+        """
+        if not self.nodes:
+            return 0.0
+        max_end   = max(n.end_time_ns   for n in self.nodes.values())
+        min_start = min(n.start_time_ns for n in self.nodes.values())
+        return max_end - min_start
+
+    def get_schedule_origin_ns(self) -> float:
+        """Returns the earliest start_time_ns across all nodes (may be non-zero after trace load)."""
+        if not self.nodes:
+            return 0.0
+        return min(n.start_time_ns for n in self.nodes.values())
 
     def get_visual_nodes(self) -> Dict[int, List[Dict]]:
-        data = {d: [] for d in range(self.config.num_devices)}
+        """
+        Returns node data for visualization.
+        All 'start' values are relative to the earliest node start (origin),
+        so the Gantt chart always begins at x=0 regardless of absolute timestamps.
+        """
+        origin = self.get_schedule_origin_ns()
+        data   = {d: [] for d in range(self.config.num_devices)}
         for node in self.nodes.values():
             data[node.device_id].append({
-                'id': node.id,
-                'text': f"S{node.stage_id} B{node.batch_id}",
-                'type': node.op_type.value,
-                'start': node.start_time_ns / 1e6,
+                'id':       node.id,
+                'text':     f"S{node.stage_id} B{node.batch_id}",
+                'type':     node.op_type.value,
+                'start':    (node.start_time_ns - origin) / 1e6,   # relative ms
                 'duration': node.duration / 1e6,
-                'stage_id': node.stage_id
+                'stage_id': node.stage_id,
             })
         return data
 
@@ -240,10 +266,10 @@ class PipelineSchedulerBase(ABC):
         edges = []
         for u, v, d in self.graph.edges(data=True):
             edges.append({
-                'src': self.nodes[u],
-                'dst': self.nodes[v],
-                'type': d.get('type'),
-                'weight': d.get('weight', 0)
+                'src':    self.nodes[u],
+                'dst':    self.nodes[v],
+                'type':   d.get('type'),
+                'weight': d.get('weight', 0),
             })
         return edges
 
@@ -255,3 +281,89 @@ class PipelineSchedulerBase(ABC):
     def _validate_trace_sequences(self, trace_loader, stage_mapping: Optional[Dict[int, int]]) -> Dict:
         pass
 
+
+    def inject_latencies_from_trace(self,default_non_critical_latency: float = 0.0,
+                                    preserve_existing_latency: bool = True,) -> dict:
+        if not self.graph:
+            raise RuntimeError("DAG graph not built. Call build_dag() first.")
+
+        missing = [
+            nid for nid, n in self.nodes.items()
+            if getattr(n, 'trace_start_time_ns', None) is None
+            or getattr(n, 'trace_end_time_ns',   None) is None
+        ]
+        if missing:
+            raise RuntimeError(
+                f"{len(missing)} nodes missing trace timestamps. "
+                f"Call load_durations_from_trace() first. First few: {missing[:5]}"
+            )
+
+        topo_order         = list(nx.topological_sort(self.graph))
+        total_gap_ns       = 0.0
+        negative_gap_count = 0
+        max_gap_ns         = 0.0
+        edges_modified     = 0
+
+        # ── Phase 1: assign edge weights from trace gaps ──────────────────────
+        for v_id in topo_order:
+            v_node        = self.nodes[v_id]
+            v_trace_start = v_node.trace_start_time_ns
+            predecessors  = list(self.graph.predecessors(v_id))
+            if not predecessors:
+                continue
+
+            # Critical predecessor = latest trace_end_time_ns
+            critical_u_id = None
+            max_u_end_ns  = -float('inf')
+            for u_id in predecessors:
+                u_end = getattr(self.nodes[u_id], 'trace_end_time_ns', None)
+                if u_end is not None and u_end > max_u_end_ns:
+                    max_u_end_ns  = u_end
+                    critical_u_id = u_id
+
+            if critical_u_id is None:
+                continue
+
+            gap_ns = v_trace_start - max_u_end_ns
+
+            if gap_ns <= 0:
+                if gap_ns < -1.0:
+                    negative_gap_count += 1
+                for u_id in predecessors:
+                    self.graph.edges[u_id, v_id]['weight'] = default_non_critical_latency
+                continue
+
+            # Assign gap to critical edge
+            edge_data = self.graph.edges[critical_u_id, v_id]
+            current_w  = edge_data.get('weight', 0.0)
+            new_w      = max(current_w, gap_ns) if preserve_existing_latency else gap_ns
+            if abs(new_w - current_w) > 1.0:
+                edge_data['weight'] = new_w
+                edges_modified += 1
+
+            total_gap_ns += gap_ns
+            if gap_ns > max_gap_ns:
+                max_gap_ns = gap_ns
+
+            for u_id in predecessors:
+                if u_id != critical_u_id:
+                    self.graph.edges[u_id, v_id]['weight'] = default_non_critical_latency
+
+        # ── Phase 2: anchor all node timestamps directly to trace values ──────
+        # Edge weights are injected for future simulation/critical-path analysis.
+        # Current node timestamps are set directly from trace to guarantee
+        # perfect alignment. Any recompute_schedule() call afterwards will
+        # re-propagate from source nodes using the injected edge weights.
+        for node in self.nodes.values():
+            node.start_time_ns = node.trace_start_time_ns
+            node.end_time_ns   = node.trace_end_time_ns
+
+        return {
+            "total_gap_injected_ns":    total_gap_ns,
+            "total_gap_injected_ms":    total_gap_ns / 1e6,
+            "nodes_with_negative_gap":  negative_gap_count,
+            "max_single_gap_ns":        max_gap_ns,
+            "max_single_gap_ms":        max_gap_ns / 1e6,
+            "edges_modified":           edges_modified,
+            "makespan_after_inject_ms": self.get_makespan_ms(),
+        }

@@ -130,103 +130,102 @@ class Standard1F1BScheduler(PipelineSchedulerBase):
             raise ValueError("MBS_IntervalLoader not loaded, call load_from_pp_group_paths() first")
         if not trace_loader.pp_ranks:
             raise ValueError("No pp_ranks in MBS_IntervalLoader")
-        
         if not hasattr(self, 'graph') or not self.graph:
             raise RuntimeError("DAG must be built before loading trace durations. Call build_dag() first.")
-        
+
         if stage_mapping is None:
             stage_mapping = {i: i for i in range(len(trace_loader.pp_ranks))}
-        
+
         for trace_stage_idx, sim_stage_id in stage_mapping.items():
             if sim_stage_id >= self.config.num_stages:
                 raise ValueError(f"Invalid stage mapping: simulator stage {sim_stage_id} >= num_stages {self.config.num_stages}")
-        
+
         if self.config.num_microbatches != trace_loader.num_microbatches:
             self.config.num_microbatches = trace_loader.num_microbatches
-        
+
         nodes_updated = 0
         for node_id, (start, end) in trace_loader.node_intervals.items():
             parts = node_id.split('_')
             if len(parts) != 3:
                 continue
-            
+
             phase, trace_stage_str, mb_str = parts
             trace_stage_idx = int(trace_stage_str)
             mb = int(mb_str)
-            
+
             if trace_stage_idx not in stage_mapping:
                 continue
             sim_stage_id = stage_mapping[trace_stage_idx]
-            
+
             op_type = OpType.FORWARD if phase == 'F' else OpType.BACKWARD
             sim_node_id = self.get_node_id(sim_stage_id, mb, op_type)
-            
+
             if sim_node_id not in self.nodes:
                 continue
-            
+
             node = self.nodes[sim_node_id]
-
-            node.duration = (end - start)
-            node.start_time_ns = start
-            node.end_time_ns = end
-
+            node.duration          = end - start   # ns
+            node.start_time_ns     = start
+            node.end_time_ns       = end
             node.trace_start_time_ns = start
-            node.trace_end_time_ns = end
-            
+            node.trace_end_time_ns   = end
+
             if hasattr(node, 'comp_ratio'):
                 node.comp_ratio = trace_loader.node_comp_ratio.get(node_id, 1.0)
             if hasattr(node, 'comm_comp_overlap_ratio'):
                 node.comm_comp_overlap_ratio = trace_loader.node_overlap_ratio.get(node_id, 0.0)
-            
+
             nodes_updated += 1
-        
+
         if nodes_updated == 0:
             raise ValueError("No matching nodes found between trace data and DAG")
-        
+
         validation_result = self._validate_trace_sequences(trace_loader, stage_mapping)
         if not validation_result['is_valid']:
             error_msg = "Execution sequence validation failed:\n" + "\n".join(f"  - {e}" for e in validation_result['errors'])
             raise ValueError(error_msg)
-        
+
         if validation_result['warnings']:
             print("Warnings:", "; ".join(validation_result['warnings']))
-        
-        self.recompute_schedule()
-        print(f"Loaded {nodes_updated} nodes, makespan: {self.get_makespan() / 1e6:.2f} ms")
+
+        trace_makespan_ms = (
+            max(n.end_time_ns for n in self.nodes.values()) -
+            min(n.start_time_ns for n in self.nodes.values())
+        ) / 1e6
+        print(f"Loaded {nodes_updated} nodes, makespan: {self.get_makespan_ms():.2f} ms")
+        print(f"Trace-based Makespan: {trace_makespan_ms:.2f} ms")
 
     def _validate_trace_sequences(self, trace_loader, stage_mapping: Dict[int, int]) -> Dict:
-        errors = []
+        errors   = []
         warnings = []
-        
+
         expected_nodes = set()
         for sim_stage_id in stage_mapping.values():
             for mb in range(self.config.num_microbatches):
                 for op_type in [OpType.FORWARD, OpType.BACKWARD]:
                     expected_nodes.add(self.get_node_id(sim_stage_id, mb, op_type))
-        
-        actual_nodes = set(self.nodes.keys())
-        
+
+        actual_nodes  = set(self.nodes.keys())
         missing_nodes = expected_nodes - actual_nodes
+        extra_nodes   = actual_nodes - expected_nodes
+
         if missing_nodes:
             errors.append(f"Missing {len(missing_nodes)} nodes: {sorted(list(missing_nodes))[:10]}...")
-        
-        extra_nodes = actual_nodes - expected_nodes
         if extra_nodes:
             warnings.append(f"Found {len(extra_nodes)} extra nodes: {sorted(list(extra_nodes))[:10]}...")
-        
-        invalid_intervals = [
-            f"{nid}: [{n.start_time_ns}, {n.end_time_ns}]"
+
+        invalid_durations = [
+            f"{nid}: duration={n.duration}"
             for nid, n in self.nodes.items()
-            if n.start_time_ns < 0 or n.end_time_ns < 0 or n.end_time_ns <= n.start_time_ns
+            if n.duration is None or n.duration <= 0
         ]
-        
-        if invalid_intervals:
-            errors.append(f"Found {len(invalid_intervals)} invalid time intervals")
-            errors.extend(invalid_intervals[:5])
-        
+        if invalid_durations:
+            errors.append(f"Found {len(invalid_durations)} invalid durations")
+            errors.extend(invalid_durations[:5])
+
         actual_sequences = {}
-        stage_stats = {}
-        
+        stage_stats      = {}
+
         for trace_stage_idx, sim_stage_id in stage_mapping.items():
             stage_ops = sorted(
                 [{'node_id': nid, 'start': n.start_time_ns}
@@ -234,44 +233,41 @@ class Standard1F1BScheduler(PipelineSchedulerBase):
                 key=lambda x: x['start']
             )
             actual_sequences[sim_stage_id] = [op['node_id'] for op in stage_ops]
-            
+
             fwd_count = sum(1 for n in self.nodes.values() if n.stage_id == sim_stage_id and n.op_type == OpType.FORWARD)
             bwd_count = sum(1 for n in self.nodes.values() if n.stage_id == sim_stage_id and n.op_type == OpType.BACKWARD)
-            
-            fwd_mbs = sorted([n.batch_id for n in self.nodes.values() if n.stage_id == sim_stage_id and n.op_type == OpType.FORWARD])
-            bwd_mbs = sorted([n.batch_id for n in self.nodes.values() if n.stage_id == sim_stage_id and n.op_type == OpType.BACKWARD])
-            
+            fwd_mbs   = sorted([n.batch_id for n in self.nodes.values() if n.stage_id == sim_stage_id and n.op_type == OpType.FORWARD])
+            bwd_mbs   = sorted([n.batch_id for n in self.nodes.values() if n.stage_id == sim_stage_id and n.op_type == OpType.BACKWARD])
+
             stage_stats[sim_stage_id] = {
-                'expected_fwd': self.config.num_microbatches,
-                'actual_fwd': fwd_count,
-                'expected_bwd': self.config.num_microbatches,
-                'actual_bwd': bwd_count,
-                'fwd_mbs': fwd_mbs,
-                'bwd_mbs': bwd_mbs
+                'expected_fwd': self.config.num_microbatches, 'actual_fwd': fwd_count,
+                'expected_bwd': self.config.num_microbatches, 'actual_bwd': bwd_count,
+                'fwd_mbs': fwd_mbs, 'bwd_mbs': bwd_mbs,
             }
-            
+
             if fwd_count != self.config.num_microbatches:
                 errors.append(f"Stage {sim_stage_id}: Forward count mismatch")
             if bwd_count != self.config.num_microbatches:
                 errors.append(f"Stage {sim_stage_id}: Backward count mismatch")
-            
+
             stage_nodes = sorted(
                 [n for n in self.nodes.values() if n.stage_id == sim_stage_id],
                 key=lambda n: n.start_time_ns
             )
-            
             for i in range(len(stage_nodes) - 1):
                 if stage_nodes[i].end_time_ns > stage_nodes[i + 1].start_time_ns:
-                    warnings.append(f"Stage {sim_stage_id}: Time overlap between {stage_nodes[i].id} and {stage_nodes[i + 1].id}")
-        
-        return {
-            'is_valid': len(errors) == 0,
-            'errors': errors,
-            'warnings': warnings,
-            'stage_sequences': actual_sequences if len(errors) == 0 else {},
-            'stage_stats': stage_stats
-        }
+                    warnings.append(
+                        f"Stage {sim_stage_id}: Time overlap between "
+                        f"{stage_nodes[i].id} and {stage_nodes[i+1].id}"
+                    )
 
+        return {
+            'is_valid':        len(errors) == 0,
+            'errors':          errors,
+            'warnings':        warnings,
+            'stage_sequences': actual_sequences if len(errors) == 0 else {},
+            'stage_stats':     stage_stats,
+        }
 
 def main_demo():
     """
@@ -300,7 +296,7 @@ def main_demo():
     scheduler.build_dag()
     viz = PipelineVisualizer(scheduler)
     
-    print(f"Initial Makespan: {scheduler.get_makespan():.2f}")
+    print(f"Initial Makespan: {scheduler.get_makespan_ns():.2f} ns")
     viz.draw_gantt("1_initial_gantt.png", "Initial 1F1B Schedule")
     viz.draw_dag("2_initial_dag.png", "Initial 1F1B DAG")
     
@@ -308,7 +304,7 @@ def main_demo():
     print("\n[Step 2] Simulating Single Straggler...")
     print("Purpose: Modify duration of one Forward node (Batch 5, Stage 1) to simulate computation delay.")
     scheduler.modify_node_duration(batch=5, stage=1, op_type=OpType.FORWARD, new_dur=30.0)
-    print(f"New Makespan: {scheduler.get_makespan():.2f}")
+    print(f"New Makespan: {scheduler.get_makespan_ns():.2f} ns")
     viz.draw_dag("3_single_node_modified.png", "Modified 1F1B (Single Node)")
     
     # 3. Batch Node Modifications
@@ -330,7 +326,7 @@ def main_demo():
     src_id = scheduler.get_node_id(1, 5, OpType.FORWARD)
     dst_id = scheduler.get_node_id(2, 5, OpType.FORWARD)
     scheduler.modify_edge_latency(src_id, dst_id, new_latency=15.0)
-    print(f"New Makespan: {scheduler.get_makespan():.2f}")
+    print(f"New Makespan: {scheduler.get_makespan_ns():.2f} ns")
     viz.draw_dag("5_single_edge_modified.png", "Modified 1F1B (Single Edge)")
     
     # 5. Batch Edge Modifications
@@ -346,7 +342,7 @@ def main_demo():
     print(f"Batch Edge Update Summary: {len(edge_result['updated_edges'])} edges updated.")
     
     viz.draw_dag("6_batch_edges_modified.png", "Modified 1F1B (Batch Edges)")
-    print(f"\nFinal Makespan: {scheduler.get_makespan():.2f}")
+    print(f"\nFinal Makespan: {scheduler.get_makespan_ns():.2f} ns")
     print("\n[Info] Demo Complete. Check generated PNG files for visualization.")
 
 if __name__ == "__main__":
