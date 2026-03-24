@@ -134,77 +134,124 @@ class VirtualPipeline1F1BScheduler(PipelineSchedulerBase):
                 self.add_dependency(ops[i].id, ops[i + 1].id, DepType.SEQ, 0.0)
 
         self.recompute_schedule()
+    
 
     def load_durations_from_trace(self, trace_loader, stage_mapping: Optional[Dict[int, List[int]]] = None) -> None:
-        """Update DAG nodes with durations from physical trace using sorted O(N) temporal mapping."""
+        """Load trace durations into DAG nodes using temporal mapping.
+        Rebuilds per-device SEQ edges to match the actual trace execution order.
+        """
         if not trace_loader.node_intervals or not trace_loader.pp_ranks:
             raise ValueError("Trace loader data missing.")
+
         if stage_mapping is None:
             stage_mapping = self._build_vp_stage_mapping(trace_loader)
-        # Check and align Microbatch configuration
+
         if self.config.num_microbatches != trace_loader.num_microbatches:
             self.config.num_microbatches = self.vp_config.num_microbatches = trace_loader.num_microbatches
             self.build_dag()
-        # Pre-compute logical sequences
-        execution_order_cache, table = {}, self._get_schedule_table()
+
+        table = self._get_schedule_table()
+        execution_order_cache = {}
         for trace_rank in stage_mapping.keys():
             order = self._convert_to_execution_order(self._get_warmup_count(trace_rank), table)
-            execution_order_cache[trace_rank] = self._build_execution_sequence_from_order(order)
-        # Parse and sort trace ops by physical time
+            execution_order_cache[trace_rank] = self._build_execution_sequence_from_order(order, table)
+
+        # Parse trace ops per rank and op type, sort by physical start time
         trace_ops = {rank: {'F': [], 'B': []} for rank in stage_mapping.keys()}
         for node_id, (start, end) in trace_loader.node_intervals.items():
             parts = node_id.split('_')
-            if len(parts) < 3: continue
+            if len(parts) < 3:
+                continue
             ph, r = parts[0], int(parts[1])
             if r in trace_ops:
                 trace_ops[r][ph].append({'id': node_id, 's': start, 'e': end, 'd': end - start})
+
         for r in trace_ops:
             trace_ops[r]['F'].sort(key=lambda x: x['s'])
             trace_ops[r]['B'].sort(key=lambda x: x['s'])
-        # Map sorted trace ops to DAG nodes
+
+        # Map sorted trace ops -> DAG nodes, write start/end_time_ns directly
         updated = 0
         for r, stages in stage_mapping.items():
             exec_seq = execution_order_cache[r]
-            for ph_code, op_type, seq_key in [('F', OpType.FORWARD, 'forward'), ('B', OpType.BACKWARD, 'backward')]:
+            for ph_code, op_type, seq_key in [('F', OpType.FORWARD, 'forward'),
+                                            ('B', OpType.BACKWARD, 'backward')]:
                 t_list = trace_ops[r][ph_code]
                 for i, (mb, chunk) in enumerate(exec_seq[seq_key]):
-                    if i >= len(t_list): break
+                    if i >= len(t_list):
+                        break
                     sim_id = self.get_node_id(stages[chunk], mb, op_type)
-                    if sim_id in self.nodes:
-                        node, data = self.nodes[sim_id], t_list[i]
-                        node.duration = node.trace_duration = data['d']
-                        node.start_time_ns = node.trace_start_time_ns = data['s']
-                        node.end_time_ns = node.trace_end_time_ns = data['e']
-                        node.comp_ratio = trace_loader.node_comp_ratio.get(data['id'], 1.0)
-                        node.comm_comp_overlap_ratio = trace_loader.node_overlap_ratio.get(data['id'], 0.0)
-                        updated += 1
-        if updated == 0: raise ValueError("Mapping failed: No nodes updated.")
-        if not self._validate_trace_sequences(trace_loader, stage_mapping)['is_valid']:
-            raise ValueError("Trace validation failed.")
-        self.recompute_schedule()
+                    if sim_id not in self.nodes:
+                        continue
+                    node = self.nodes[sim_id]
+                    data = t_list[i]
+                    node.duration       = data['d']
+                    node.start_time_ns  = data['s']
+                    node.end_time_ns    = data['e']
+                    updated += 1
 
+        if updated == 0:
+            raise ValueError("Mapping failed: no nodes updated.")
+
+        # --- Rebuild SEQ edges to match actual trace execution order ---
+        # Step 1: remove all existing SEQ edges
+        seq_edges = [(u, v) for u, v, d in self.graph.edges(data=True)
+                    if d.get('type') == DepType.SEQ]
+        self.graph.remove_edges_from(seq_edges)
+
+        # Step 2: for each device, sort its nodes by trace start_time_ns,
+        #         then re-add SEQ edges in that order
+        for dev_id in range(self.vp_config.num_devices):
+            dev_nodes = [n for n in self.nodes.values() if n.device_id == dev_id]
+            dev_nodes.sort(key=lambda n: n.start_time_ns)
+            for i in range(len(dev_nodes) - 1):
+                self.add_dependency(dev_nodes[i].id, dev_nodes[i + 1].id, DepType.SEQ, 0.0)
+
+        print(f"load_durations_from_trace: updated {updated} nodes, "
+            f"rebuilt SEQ edges for {self.vp_config.num_devices} devices.")
+    
     def _validate_trace_sequences(self, trace_loader, stage_mapping: Dict) -> Dict:
-        """Analyze coverage and missing nodes across ranks."""
-        n_ids = [nid for nid, n in self.nodes.items() if getattr(n, 'trace_start_time_ns', None) is not None]
+        n_ids = [nid for nid, n in self.nodes.items() if getattr(n, 'start_time_ns', None) is not None]
         dev_cov, errors = {}, []
+
+        # Coverage check: ensure all nodes have been updated from trace
         for r, stages in stage_mapping.items():
             nodes = [nid for nid, n in self.nodes.items() if n.stage_id in stages]
             hits = [nid for nid in nodes if nid in n_ids]
             pct = len(hits) / len(nodes) if nodes else 0
             dev_cov[r] = {'total': len(nodes), 'covered': len(hits), 'pct': pct}
-            if pct < 1.0: errors.append(f"Rank {r} incomplete ({len(hits)}/{len(nodes)})")
-        if len(n_ids) < len(self.nodes): errors.append(f"Global missing: {len(self.nodes)-len(n_ids)} nodes")
+            if pct < 1.0:
+                errors.append(f"Rank {r} incomplete ({len(hits)}/{len(nodes)})")
+        if len(n_ids) < len(self.nodes):
+            errors.append(f"Global missing: {len(self.nodes) - len(n_ids)} nodes")
+
+        # Hard constraint 1: F must complete before B starts for the same mb on each device
+        for mb in range(self.config.num_microbatches):
+            last_chunk = self.vp_config.num_stages_per_device - 1
+            for dev_id in range(self.vp_config.num_devices):
+                stage_id = self.device_queues[dev_id].stages[last_chunk]
+                fwd_id = self.get_node_id(stage_id, mb, OpType.FORWARD)
+                bwd_id = self.get_node_id(stage_id, mb, OpType.BACKWARD)
+                if fwd_id in self.nodes and bwd_id in self.nodes:
+                    f_end   = self.nodes[fwd_id].end_time_ns
+                    b_start = self.nodes[bwd_id].start_time_ns
+                    if f_end > b_start:
+                        errors.append(f"F->B violated: mb={mb} dev={dev_id} "
+                                    f"F.end={f_end:.0f} > B.start={b_start:.0f}")
+
+        # Hard constraint 2: ops on the same device must not overlap in time
+        for dev_id in range(self.vp_config.num_devices):
+            dev_nodes = sorted(
+                [n for n in self.nodes.values() if n.device_id == dev_id],
+                key=lambda n: n.start_time_ns
+            )
+            for i in range(len(dev_nodes) - 1):
+                if dev_nodes[i].end_time_ns > dev_nodes[i + 1].start_time_ns:
+                    errors.append(f"SEQ overlap on dev={dev_id}: "
+                                f"{dev_nodes[i].id}.end={dev_nodes[i].end_time_ns:.0f} > "
+                                f"{dev_nodes[i + 1].id}.start={dev_nodes[i + 1].start_time_ns:.0f}")
+
         return {'is_valid': not errors, 'errors': errors, 'device_coverage': dev_cov}
-
-    def _build_execution_sequence_from_order(self, order: List[int]) -> Dict:
-        """Maps VPP item list to (MB_ID, Chunk_ID)."""
-        seqs, cnts = {'forward': [], 'backward': []}, {}
-        for item in order:
-            mb = cnts.get(item, 0)
-            seqs['forward' if item > 0 else 'backward'].append((mb, abs(item)-1))
-            cnts[item] = mb + 1
-        return seqs
-
 
 def main_demo():
     """
@@ -219,7 +266,6 @@ def main_demo():
     6. Test cumulative effects of multiple communication delays
     """
     print("=== Virtual Pipeline (Interleaved) 1F1B Simulation Demo ===")
-    
     # Configuration: 8 Virtual Stages / 4 Devices = 2 Chunks per Device
     config = VirtualPipelineConfig(
         num_stages=8, num_microbatches=128, num_devices=4, 

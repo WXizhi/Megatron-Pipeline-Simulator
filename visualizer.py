@@ -118,6 +118,7 @@ class PipelineVisualizer:
         plt.tight_layout(rect=[0, 0, 0.85, 1])
         plt.savefig(filename, dpi=200, bbox_inches='tight')
         plt.close()
+    
 
     def draw_dag(self, filename: str, title: str = "Pipeline DAG", max_width_inch: float = 200.0, target_width_inch: float = 80.0):
         SEQ_RAD = 0.25

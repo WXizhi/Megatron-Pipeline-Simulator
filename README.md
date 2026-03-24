@@ -142,11 +142,16 @@ python trace_loader.py --folder /path/to/trace/iteration_N --test_vp --vpp 2
 The simulator generates Gantt charts and DAG diagrams to visualize the schedules. Sample outputs are saved in the [`result_figs`](./result_figs) directory.
 
 * **Standard Gantt**: [`1F1B_gantt.png`](./result_figs/1F1B_gantt.png)
-* **Standard DAG**: [`1F1B_Graph.png`](./result_figs/1F1B_Graph.png)
-* **Interleaved Gantt**: [`vp1F1B_gantt.png`](./result_figs/vp1F1B_gantt.png)
-* **Interleaved DAG**: [`vp1F1B_Graph.png`](./result_figs/vp1F1B_Graph.png)
-* **Interleaved Gantt reconstructed from trace**: [`vp_trace_based_schedule.png`](./result_figs/vp_trace_based_schedule.png)
-* **Interleaved DAG reconstructed from trace**: [`vp_trace_based_dag.png`](./result_figs/vp_trace_based_dag.png)
+* **Standard DAG**: [`1F1B_dag.png`](./result_figs/1F1B_dag.png)
+* **Interleaved Gantt**: [`vp1F1B_gantt.png`](./result_figs/vp1F1B_sim_gantt.png)
+* **Interleaved DAG**: [`vp1F1B_sim_dag.png`](./result_figs/vp1F1B_sim_dag.png)
+* **Interleaved Gantt reconstructed from trace**: [`vp1F1B_trace_gantt.png`](./result_figs/vp1F1B_trace_gantt.png)
+* **Interleaved DAG reconstructed from trace**: [`vp1F1B_trace_dag.png`](./result_figs/vp1F1B_trace_dag.png)
+
+
+> [!NOTE]
+> The trace-reconstructed Gantt and DAG reflect the actual microbatch execution order observed in the profiler trace, which may differ from the simulated schedule. This is expected: the interleaved 1F1B schedule admits multiple valid microbatch orderings as long as the hard data-dependency constraints (forward chunk order, backward chunk order, F→B per microbatch, and cross-device pipeline communication) are satisfied. The SEQ edges in the trace-reconstructed DAG are rebuilt to match the physical execution order rather than the theoretical simulation order.
+
 
 ---
 ## Acknowledgements

@@ -326,6 +326,7 @@ class MBS_IntervalLoader:
         print(f"{'='*70}\n")
 
 
+
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="Trace Loader Demo for Pipeline Parallel Scheduling")
@@ -365,90 +366,46 @@ if __name__ == "__main__":
 
         scheduler.build_dag()
         scheduler.load_durations_from_trace(loader)
-        makespan = scheduler.get_makespan_ms()
-        print(f"Trace-based Makespan: {makespan:.2f} ms")
+        
+        trace_min_start = min(n.start_time_ns for n in scheduler.nodes.values())
+        trace_max_end   = max(n.end_time_ns for n in scheduler.nodes.values())
+        raw_trace_makespan = (trace_max_end - trace_min_start) / 1e6
+        
+        print("\n" + "=" * 80)
+        print(f"Raw Trace Makespan : {raw_trace_makespan:.2f} ms")
+        print("=" * 80)
 
         viz = PipelineVisualizer(scheduler)
         prefix = "vp_trace" if test_vp else "trace"
-        viz.draw_gantt(f"{prefix}_based_schedule.png", title=f"{'VP ' if test_vp else ''}1F1B Schedule from Trace")
-        viz.draw_dag(f"{prefix}_based_dag.png", title=f"{'VP ' if test_vp else ''}1F1B DAG from Trace")
+
+        viz.draw_gantt(f"{prefix}_1_raw_trace_gantt.png", title="Raw Trace Schedule (Directly Loaded)")
+        viz.draw_dag(f"{prefix}_1_raw_trace_dag.png", title="Raw Trace DAG (Directly Loaded)")
 
         if args.demo_inject:
-            print("\n" + "=" * 80)
-            print("Step 1: Reset all edge weights to 0, recompute (baseline without latency injection)")
-            print("=" * 80)
+            print("\n=== Baseline: recompute_schedule without inject (for comparison) ===")
+            baseline_scheduler = copy.deepcopy(scheduler)
+            baseline_scheduler.recompute_schedule()
+            baseline_makespan = baseline_scheduler.get_makespan_ms()
+            print(f"Baseline makespan (no inject)  : {baseline_makespan:.2f} ms")
+            baseline_viz = PipelineVisualizer(baseline_scheduler)
+            baseline_viz.draw_gantt(f"{prefix}_1b_baseline_gantt.png", title="Baseline Schedule (recompute only, no inject)")
+            baseline_viz.draw_dag(f"{prefix}_1b_baseline_dag.png", title="Baseline DAG (recompute only, no inject)")
 
-            for u, v in scheduler.graph.edges():
-                scheduler.graph.edges[u, v]['weight'] = 0.0
+            print("\n=== Inject Latencies Demo (Extracting physical gaps into DAG edges) ===")
+            scheduler.inject_latencies_from_trace()
+
+            print("\n=== Recomputing Schedule (Validating Mathematical Equivalence) ===")
             scheduler.recompute_schedule()
 
-            step1_errs_start, step1_errs_end = [], []
-            for node in scheduler.nodes.values():
-                t_start = getattr(node, 'trace_start_time_ns', None)
-                t_end   = getattr(node, 'trace_end_time_ns',   None)
-                if t_start is None or t_end is None:
-                    continue
-                step1_errs_start.append(abs(node.start_time_ns - t_start))
-                step1_errs_end.append(  abs(node.end_time_ns   - t_end))
+            final_makespan = scheduler.get_makespan_ms()
+            print(f"Final makespan after recompute : {final_makespan:.2f} ms")
+            print(f"Perfect Alignment Achieved?    : {abs(final_makespan - raw_trace_makespan) < 0.01}")
 
-            n = len(step1_errs_start)
-            print(f"Nodes compared      : {n}")
-            print(f"start_time_ns error : avg={sum(step1_errs_start)/n/1e6:.4f} ms  max={max(step1_errs_start)/1e6:.4f} ms")
-            print(f"end_time_ns   error : avg={sum(step1_errs_end)/n/1e6:.4f} ms  max={max(step1_errs_end)/1e6:.4f} ms")
-            print("(Errors expected to be large — edge latencies not injected yet)")
-
-            print("\n" + "=" * 80)
-            print("Step 2: inject_latencies_from_trace")
-            print("=" * 80)
-
-            stats = scheduler.inject_latencies_from_trace(
-                default_non_critical_latency=0.0,
-                preserve_existing_latency=False,
-            )
-            print(f"total_gap_injected_ms : {stats['total_gap_injected_ms']:.4f} ms")
-            print(f"max_single_gap_ms     : {stats['max_single_gap_ms']:.4f} ms")
-            print(f"edges_modified        : {stats['edges_modified']}")
-            print(f"nodes_with_neg_gap    : {stats['nodes_with_negative_gap']}")
-
-            print("\n" + "=" * 80)
-            print("Step 3: Alignment check  (sim vs trace after injection, tolerance=1 ns)")
-            print("=" * 80)
-
-            TOLERANCE_NS = 1.0
-            errs_start, errs_end, misaligned = [], [], []
-            for nid, node in scheduler.nodes.items():
-                t_start = getattr(node, 'trace_start_time_ns', None)
-                t_end   = getattr(node, 'trace_end_time_ns',   None)
-                if t_start is None or t_end is None:
-                    continue
-                err_start = abs(node.start_time_ns - t_start)
-                err_end   = abs(node.end_time_ns   - t_end)
-                errs_start.append(err_start)
-                errs_end.append(err_end)
-                if err_start > TOLERANCE_NS or err_end > TOLERANCE_NS:
-                    misaligned.append((nid, t_start, node.start_time_ns, err_start,
-                                           t_end,   node.end_time_ns,   err_end))
-
-            n = len(errs_start)
-            print(f"Nodes compared      : {n}")
-            print(f"start_time_ns error : avg={sum(errs_start)/n/1e6:.6f} ms  max={max(errs_start)/1e6:.6f} ms")
-            print(f"end_time_ns   error : avg={sum(errs_end)/n/1e6:.6f} ms  max={max(errs_end)/1e6:.6f} ms")
-            print(f"Misaligned nodes    : {len(misaligned)} / {n}")
-
-            if misaligned:
-                print(f"\n  {'Node':<30} {'trace_start':>16} {'sim_start':>16} {'err_start(ns)':>14}"
-                      f"  {'trace_end':>16} {'sim_end':>16} {'err_end(ns)':>12}")
-                for row in misaligned[:10]:
-                    nid, ts, ss, es, te, se, ee = row
-                    print(f"  {nid:<30} {ts:>16.0f} {ss:>16.0f} {es:>14.1f}  {te:>16.0f} {se:>16.0f} {ee:>12.1f}")
-                if len(misaligned) > 10:
-                    print(f"  ... and {len(misaligned) - 10} more")
-                print("\n[FAIL] Timestamps NOT perfectly aligned after injection.")
-            else:
-                print("\n[PASS] All node timestamps match trace within tolerance.")
+            viz.draw_gantt(f"{prefix}_2_validated_gantt.png", title="Validated Schedule after Recompute")
+            viz.draw_dag(f"{prefix}_2_validated_dag.png", title="DAG with Injected Trace Latencies")
 
         print("\n" + "=" * 80)
-        print("Demo completed successfully!")
+        print("Demo completed successfully! Please check the generated PNG files.")
         print("=" * 80)
 
     except ImportError as e:

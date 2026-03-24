@@ -282,88 +282,60 @@ class PipelineSchedulerBase(ABC):
         pass
 
 
-    def inject_latencies_from_trace(self,default_non_critical_latency: float = 0.0,
-                                    preserve_existing_latency: bool = True,) -> dict:
+    def inject_latencies_from_trace(self) -> dict:
+        """
+        Inject trace-observed latencies into DAG edge weights using longest-path (critical predecessor) strategy.
+        Relies solely on start_time_ns and end_time_ns. Raises on any negative gap (causality violation).
+        """
         if not self.graph:
             raise RuntimeError("DAG graph not built. Call build_dag() first.")
 
-        missing = [
-            nid for nid, n in self.nodes.items()
-            if getattr(n, 'trace_start_time_ns', None) is None
-            or getattr(n, 'trace_end_time_ns',   None) is None
-        ]
-        if missing:
-            raise RuntimeError(
-                f"{len(missing)} nodes missing trace timestamps. "
-                f"Call load_durations_from_trace() first. First few: {missing[:5]}"
-            )
+        topo_order = list(nx.topological_sort(self.graph))
+        total_gap_ns, max_gap_ns, edges_modified = 0.0, 0.0, 0
+        processed_nodes = set()
 
-        topo_order         = list(nx.topological_sort(self.graph))
-        total_gap_ns       = 0.0
-        negative_gap_count = 0
-        max_gap_ns         = 0.0
-        edges_modified     = 0
-
-        # ── Phase 1: assign edge weights from trace gaps ──────────────────────
         for v_id in topo_order:
-            v_node        = self.nodes[v_id]
-            v_trace_start = v_node.trace_start_time_ns
-            predecessors  = list(self.graph.predecessors(v_id))
-            if not predecessors:
+            v_node = self.nodes[v_id]
+            preds = list(self.graph.predecessors(v_id))
+
+            for u_id in preds:
+                if u_id not in processed_nodes:
+                    raise RuntimeError(f"Topological order violation: node '{v_id}' reached before predecessor '{u_id}' was processed.")
+
+            if not preds:
+                v_node.end_time_ns = v_node.start_time_ns + v_node.duration
+                processed_nodes.add(v_id)
                 continue
 
-            # Critical predecessor = latest trace_end_time_ns
-            critical_u_id = None
-            max_u_end_ns  = -float('inf')
-            for u_id in predecessors:
-                u_end = getattr(self.nodes[u_id], 'trace_end_time_ns', None)
-                if u_end is not None and u_end > max_u_end_ns:
-                    max_u_end_ns  = u_end
-                    critical_u_id = u_id
+            max_arrival, critical_u = 0.0, None
+            for u_id in preds:
+                self.graph.edges[u_id, v_id]['weight'] = 0.0
+                u_end = self.nodes[u_id].end_time_ns
+                if u_end > max_arrival:
+                    max_arrival, critical_u = u_end, u_id
 
-            if critical_u_id is None:
-                continue
+            gap = v_node.start_time_ns - max_arrival
+            if gap < 0:
+                raise ValueError(
+                    f"Negative gap (causality violation):\n"
+                    f"  Node '{v_id}' physical start: {v_node.start_time_ns/1e6:.4f} ms\n"
+                    f"  Critical pred '{critical_u}' latest end: {max_arrival/1e6:.4f} ms\n"
+                    f"  Gap: {gap/1e6:.4f} ms\n"
+                    f"Check trace mapping logic in trace_loader.py or profiler communication overlap."
+                )
 
-            gap_ns = v_trace_start - max_u_end_ns
-
-            if gap_ns <= 0:
-                if gap_ns < -1.0:
-                    negative_gap_count += 1
-                for u_id in predecessors:
-                    self.graph.edges[u_id, v_id]['weight'] = default_non_critical_latency
-                continue
-
-            # Assign gap to critical edge
-            edge_data = self.graph.edges[critical_u_id, v_id]
-            current_w  = edge_data.get('weight', 0.0)
-            new_w      = max(current_w, gap_ns) if preserve_existing_latency else gap_ns
-            if abs(new_w - current_w) > 1.0:
-                edge_data['weight'] = new_w
+            total_gap_ns += gap
+            max_gap_ns = max(max_gap_ns, gap)
+            if critical_u is not None:
+                self.graph.edges[critical_u, v_id]['weight'] = gap
                 edges_modified += 1
 
-            total_gap_ns += gap_ns
-            if gap_ns > max_gap_ns:
-                max_gap_ns = gap_ns
+            v_node.end_time_ns = v_node.start_time_ns + v_node.duration
+            processed_nodes.add(v_id)
 
-            for u_id in predecessors:
-                if u_id != critical_u_id:
-                    self.graph.edges[u_id, v_id]['weight'] = default_non_critical_latency
+        print(f"[Inject Summary] nodes={len(processed_nodes)} "
+            f"total_gap={total_gap_ns/1e6:.4f}ms "
+            f"edges_modified={edges_modified} "
+            f"max_gap={max_gap_ns/1e6:.4f}ms")
 
-        # ── Phase 2: anchor all node timestamps directly to trace values ──────
-        # Edge weights are injected for future simulation/critical-path analysis.
-        # Current node timestamps are set directly from trace to guarantee
-        # perfect alignment. Any recompute_schedule() call afterwards will
-        # re-propagate from source nodes using the injected edge weights.
-        for node in self.nodes.values():
-            node.start_time_ns = node.trace_start_time_ns
-            node.end_time_ns   = node.trace_end_time_ns
-
-        return {
-            "total_gap_injected_ns":    total_gap_ns,
-            "total_gap_injected_ms":    total_gap_ns / 1e6,
-            "nodes_with_negative_gap":  negative_gap_count,
-            "max_single_gap_ns":        max_gap_ns,
-            "max_single_gap_ms":        max_gap_ns / 1e6,
-            "edges_modified":           edges_modified,
-            "makespan_after_inject_ms": self.get_makespan_ms(),
-        }
+        return {"total_gap_injected_ns": total_gap_ns, "edges_modified": edges_modified, "processed_nodes": len(processed_nodes)}
