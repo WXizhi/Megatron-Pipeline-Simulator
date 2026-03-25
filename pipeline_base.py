@@ -87,6 +87,14 @@ class PipelineSchedulerBase(ABC):
     def build_dag(self):
         pass
 
+    def _reset_state(self) -> None:
+        """Clear all graph, nodes, queues and schedule data before a fresh load."""
+        self.graph.clear()
+        self.nodes.clear()
+        self.device_queues.clear()        
+        # Re-initialize device_queues with correct topology
+        self._init_topology()
+
     def _init_topology(self):
         queues = {d: [] for d in range(self.config.num_devices)}
         for s in range(self.config.num_stages):
@@ -339,3 +347,13 @@ class PipelineSchedulerBase(ABC):
             f"max_gap={max_gap_ns/1e6:.4f}ms")
 
         return {"total_gap_injected_ns": total_gap_ns, "edges_modified": edges_modified, "processed_nodes": len(processed_nodes)}
+    
+
+    def build_dag_from_trace(self, trace_loader, stage_mapping: Optional[Dict[int, int]] = None) -> None:
+        """One-click wrapper to load real durations from trace and rebuild the schedule timeline.
+        """
+        self._reset_state()
+        self.build_dag()
+        self.load_durations_from_trace(trace_loader, stage_mapping)
+        self.inject_latencies_from_trace()
+        self.recompute_schedule()

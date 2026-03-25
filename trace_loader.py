@@ -325,20 +325,18 @@ class MBS_IntervalLoader:
             print(f"{stage_idx:<8} {rank:<8} {avg_fwd:<15.2f} {avg_bwd:<15.2f} {comp_ratio:<12.3f}")
         print(f"{'='*70}\n")
 
-
-
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="Trace Loader Demo for Pipeline Parallel Scheduling")
     parser.add_argument("--folder", type=str, required=True, help="Path to trace data folder")
     parser.add_argument("--test_vp", action="store_true", help="Test VP 1F1B scheduler (default: Standard 1F1B)")
     parser.add_argument("--vpp", type=int, default=1, help="Virtual pipeline parallelism degree (default: 1)")
-    parser.add_argument("--demo_inject", action="store_true", help="Run inject_latencies_from_trace alignment demo")
     args = parser.parse_args()
 
     folderpath = args.folder
     test_vp = args.test_vp
     vpp = args.vpp if test_vp else 1
+    prefix = "vp" if test_vp else "std"
 
     print("=" * 80)
     print(f"Folder: {folderpath}  |  Mode: {'VP 1F1B' if test_vp else 'Standard 1F1B'}  |  VPP: {vpp}")
@@ -353,72 +351,61 @@ if __name__ == "__main__":
 
         if test_vp:
             from sim_vp1F1B import VirtualPipeline1F1BScheduler, VirtualPipelineConfig
-            from visualizer import PipelineVisualizer
             num_devices = len(loader.pp_ranks)
             num_stages = num_devices * vpp
             config = VirtualPipelineConfig(num_stages=num_stages, num_microbatches=loader.num_microbatches, num_devices=num_devices)
             scheduler = VirtualPipeline1F1BScheduler(config)
         else:
             from sim_1F1B import Standard1F1BScheduler, ScheduleConfig
-            from visualizer import PipelineVisualizer
             config = ScheduleConfig(num_stages=len(loader.pp_ranks), num_microbatches=loader.num_microbatches, num_devices=len(loader.pp_ranks))
             scheduler = Standard1F1BScheduler(config)
 
+        # ====================== Step 1: load_durations_from_trace only ======================
+        print("\n=== Step 1: load_durations_from_trace (durations only) ===")
         scheduler.build_dag()
         scheduler.load_durations_from_trace(loader)
-        
+        viz = PipelineVisualizer(scheduler)
+        viz.draw_gantt(f"{prefix}_durations_only_gantt.png", title="After load_durations_from_trace only")
+        viz.draw_dag(f"{prefix}_durations_only_dag.png", title="After load_durations_from_trace only")
+
+        # ====================== Step 2: full build_dag_from_trace ======================
+        print("\n=== Step 2: build_dag_from_trace (full alignment) ===")
+        scheduler.build_dag_from_trace(loader)
+
         trace_min_start = min(n.start_time_ns for n in scheduler.nodes.values())
         trace_max_end   = max(n.end_time_ns for n in scheduler.nodes.values())
         raw_trace_makespan = (trace_max_end - trace_min_start) / 1e6
-        
+
         print("\n" + "=" * 80)
-        print(f"Raw Trace Makespan : {raw_trace_makespan:.2f} ms")
+        print(f"Raw Trace Makespan      : {raw_trace_makespan:.2f} ms")
+        print(f"Recomputed Makespan     : {scheduler.get_makespan_ms():.2f} ms")
+        print(f"Perfect Alignment?      : {abs(scheduler.get_makespan_ms() - raw_trace_makespan) < 0.01}")
         print("=" * 80)
 
-        viz = PipelineVisualizer(scheduler)
-        prefix = "vp_trace" if test_vp else "trace"
+        # Aligned visualizations
+        viz.draw_gantt(f"{prefix}_aligned_gantt.png", 
+                      title="Aligned Schedule (build_dag_from_trace)")
+        viz.draw_dag(f"{prefix}_aligned_dag.png", 
+                    title="DAG with Injected Trace Latencies")
 
-        viz.draw_gantt(f"{prefix}_1_raw_trace_gantt.png", title="Raw Trace Schedule (Directly Loaded)")
-        viz.draw_dag(f"{prefix}_1_raw_trace_dag.png", title="Raw Trace DAG (Directly Loaded)")
+        # ====================== Top 10 longest injected edge latencies ======================
+        print("\n=== Top 10 longest injected edge latencies (after inject_latencies_from_trace) ===")
+        edge_latencies = []
+        for u, v, data in scheduler.graph.edges(data=True):
+            latency = data.get('weight', 0)
+            if latency > 0:
+                edge_latencies.append((latency, u, v))
 
-        if args.demo_inject:
-            print("\n=== Baseline: recompute_schedule without inject (for comparison) ===")
-            baseline_scheduler = copy.deepcopy(scheduler)
-            baseline_scheduler.recompute_schedule()
-            baseline_makespan = baseline_scheduler.get_makespan_ms()
-            print(f"Baseline makespan (no inject)  : {baseline_makespan:.2f} ms")
-            baseline_viz = PipelineVisualizer(baseline_scheduler)
-            baseline_viz.draw_gantt(f"{prefix}_1b_baseline_gantt.png", title="Baseline Schedule (recompute only, no inject)")
-            baseline_viz.draw_dag(f"{prefix}_1b_baseline_dag.png", title="Baseline DAG (recompute only, no inject)")
-
-            print("\n=== Inject Latencies Demo (Extracting physical gaps into DAG edges) ===")
-            scheduler.inject_latencies_from_trace()
-
-            print("\n=== Recomputing Schedule (Validating Mathematical Equivalence) ===")
-            scheduler.recompute_schedule()
-
-            final_makespan = scheduler.get_makespan_ms()
-            print(f"Final makespan after recompute : {final_makespan:.2f} ms")
-            print(f"Perfect Alignment Achieved?    : {abs(final_makespan - raw_trace_makespan) < 0.01}")
-
-            viz.draw_gantt(f"{prefix}_2_validated_gantt.png", title="Validated Schedule after Recompute")
-            viz.draw_dag(f"{prefix}_2_validated_dag.png", title="DAG with Injected Trace Latencies")
+        edge_latencies.sort(reverse=True)
+        for i, (lat_ns, u, v) in enumerate(edge_latencies[:10]):
+            lat_ms = lat_ns / 1e6
+            print(f"{i+1:2d}. {lat_ms:8.3f} ms : {u} → {v}")
 
         print("\n" + "=" * 80)
         print("Demo completed successfully! Please check the generated PNG files.")
         print("=" * 80)
 
-    except ImportError as e:
-        import traceback
-        print(f"Import error: {e}")
-        traceback.print_exc()
-    except FileNotFoundError as e:
-        print(f"File not found: {e}")
-    except ValueError as e:
-        import traceback
-        print(f"Validation error: {e}")
-        traceback.print_exc()
     except Exception as e:
         import traceback
-        print(f"Unexpected error: {e}")
+        print(f"Error: {e}")
         traceback.print_exc()
