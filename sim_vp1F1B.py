@@ -268,7 +268,7 @@ def main_demo():
     print("=== Virtual Pipeline (Interleaved) 1F1B Simulation Demo ===")
     # Configuration: 8 Virtual Stages / 4 Devices = 2 Chunks per Device
     config = VirtualPipelineConfig(
-        num_stages=8, num_microbatches=128, num_devices=4, 
+        num_stages=8, num_microbatches=6, num_devices=4, 
         fwd_dur=2.0, bwd_dur=4.0,comm_latency=0
     )
     scheduler = VirtualPipeline1F1BScheduler(config)

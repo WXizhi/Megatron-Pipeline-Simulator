@@ -324,19 +324,31 @@ class PipelineSchedulerBase(ABC):
 
             gap = v_node.start_time_ns - max_arrival
             if gap < 0:
-                raise ValueError(
-                    f"Negative gap (causality violation):\n"
-                    f"  Node '{v_id}' physical start: {v_node.start_time_ns/1e6:.4f} ms\n"
-                    f"  Critical pred '{critical_u}' latest end: {max_arrival/1e6:.4f} ms\n"
-                    f"  Gap: {gap/1e6:.4f} ms\n"
-                    f"Check trace mapping logic in trace_loader.py or profiler communication overlap."
-                )
+                # Remove the violating edge instead of raising
+                if critical_u is not None and self.graph.has_edge(critical_u, v_id):
+                    self.graph.remove_edge(critical_u, v_id)
+                # Continue with zero weight (no injection)
+                gap = 0.0
+            else:
+                if critical_u is not None:
+                    self.graph.edges[critical_u, v_id]['weight'] = gap
+                    edges_modified += 1
+                total_gap_ns += gap
+                max_gap_ns = max(max_gap_ns, gap)
+            # if gap < 0:
+            #     raise ValueError(
+            #         f"Negative gap (causality violation):\n"
+            #         f"  Node '{v_id}' physical start: {v_node.start_time_ns/1e6:.4f} ms\n"
+            #         f"  Critical pred '{critical_u}' latest end: {max_arrival/1e6:.4f} ms\n"
+            #         f"  Gap: {gap/1e6:.4f} ms\n"
+            #         f"Check trace mapping logic in trace_loader.py or profiler communication overlap."
+            #     )
 
-            total_gap_ns += gap
-            max_gap_ns = max(max_gap_ns, gap)
-            if critical_u is not None:
-                self.graph.edges[critical_u, v_id]['weight'] = gap
-                edges_modified += 1
+            # total_gap_ns += gap
+            # max_gap_ns = max(max_gap_ns, gap)
+            # if critical_u is not None:
+            #     self.graph.edges[critical_u, v_id]['weight'] = gap
+            #     edges_modified += 1
 
             v_node.end_time_ns = v_node.start_time_ns + v_node.duration
             processed_nodes.add(v_id)

@@ -150,3 +150,123 @@ class PipelineVisualizer:
         plt.tight_layout(rect=[0, 0, 0.85, 1])
         plt.savefig(filename, dpi=200, bbox_inches='tight')
         plt.close()
+
+    def draw_optimization_thresholds_gantt(self, 
+                                           analyzer, 
+                                           filename: str = "optimization_thresholds_gantt.png",
+                                           title: str = "Pipeline Optimization Thresholds (Δ*) Gantt"):
+        """Gantt chart colored by optimization threshold Δ* (tight, English-only version)."""
+        if not hasattr(analyzer, 'impact_analysis_report') or analyzer.impact_analysis_report is None:
+            analyzer.analyze_optimization_impact()
+
+        import matplotlib.pyplot as plt
+        from matplotlib.colors import Normalize, LinearSegmentedColormap
+        from matplotlib.cm import ScalarMappable
+        from mpl_toolkits.axes_grid1 import make_axes_locatable
+        import numpy as np
+
+        for nid in self.scheduler.nodes:
+            if nid not in analyzer.optimization_thresholds:
+                analyzer.optimization_thresholds[nid] = 0.0
+
+        thresholds_ns = np.array(list(analyzer.optimization_thresholds.values()))
+        immediate_nodes = {nid for nid, t in analyzer.optimization_thresholds.items() if t < 1e3}
+        ineffective_nodes = {nid for nid, t in analyzer.optimization_thresholds.items() if t >= analyzer.makespan}
+        threshold_nodes = set(analyzer.optimization_thresholds.keys()) - immediate_nodes - ineffective_nodes
+
+        if threshold_nodes:
+            threshold_values = [analyzer.optimization_thresholds[nid]/1e6 for nid in threshold_nodes]
+            min_thresh_ms = min(threshold_values)
+            max_thresh_ms = max(threshold_values)
+            p95_thresh_ms = np.percentile(threshold_values, 95)
+            log_min = np.log1p(min_thresh_ms)
+            log_p95 = np.log1p(p95_thresh_ms)
+            norm = Normalize(vmin=log_min, vmax=log_p95)
+            colors = ['#99EBFF', '#F87C63']
+            cmap = LinearSegmentedColormap.from_list('custom_gradient', colors)
+        else:
+            norm = Normalize(vmin=0, vmax=1)
+            cmap = plt.cm.get_cmap('Greys')
+            min_thresh_ms = max_thresh_ms = p95_thresh_ms = 0
+
+        makespan_ms = self.scheduler.get_makespan_ms() if hasattr(self.scheduler, 'get_makespan_ms') else analyzer.makespan / 1e6
+        fig, ax, width_inch, height_inch, scale_factor = self._setup_figure(max_width_inch=200.0, target_width_inch=80.0)
+
+        nodes_data = self.scheduler.get_visual_nodes() if hasattr(self.scheduler, 'get_visual_nodes') else {}
+        min_start = min((task['start'] for dev_tasks in nodes_data.values() for task in dev_tasks), default=0)
+
+        for dev_id in range(self.config.num_devices):
+            y_pos = self.config.num_devices - 1 - dev_id
+            for task in nodes_data.get(dev_id, []):
+                start_ms = task['start']
+                dur_ms = task['duration']
+                if dur_ms <= 0:
+                    continue
+
+                node_id = task['id']
+                threshold_ns = analyzer.optimization_thresholds.get(node_id, analyzer.makespan)
+                threshold_ms = threshold_ns / 1e6
+
+                if node_id in immediate_nodes:
+                    color, edgecolor, linewidth, alpha, text_color = '#1e3a8a', '#1e40af', 3, 1.0, 'white'
+                elif node_id in threshold_nodes:
+                    clipped_threshold = min(threshold_ms, p95_thresh_ms)
+                    normalized = norm(np.log1p(clipped_threshold))
+                    if threshold_ms > p95_thresh_ms:
+                        normalized = 1.0
+                    color = cmap(normalized)
+                    edgecolor = '#374151'
+                    linewidth = 1.5
+                    alpha = 0.95
+                    text_color = 'white' if normalized < 0.5 else '#1f2937'
+                else:
+                    color, edgecolor, linewidth, alpha, text_color = '#d1d5db', '#9ca3af', 0.5, 0.4, '#6b7280'
+
+                rect = plt.Rectangle((start_ms, y_pos - 0.35), dur_ms, 0.7,
+                                   facecolor=color, edgecolor=edgecolor, 
+                                   linewidth=linewidth, alpha=alpha, zorder=20)
+                ax.add_patch(rect)
+
+                cx = start_ms + dur_ms / 2
+                visual_width_inch = dur_ms * scale_factor
+                fontsize = 7 if visual_width_inch >= 0.5 else (5 if visual_width_inch >= 0.3 else 4)
+                label = self._get_label(task) if hasattr(self, '_get_label') else f"{task.get('type','')}{task.get('id','')}"
+
+                if dur_ms > 1.0:
+                    ax.text(cx, y_pos, label, ha='center', va='center', 
+                           fontsize=fontsize, fontweight='bold' if node_id in immediate_nodes else 'normal',
+                           color=text_color, zorder=40, clip_on=True)
+
+        ax.set_xlabel('Time (ms)', fontsize=12, fontweight='bold')
+        ax.set_ylabel('Device ID', fontsize=12, fontweight='bold')
+        immediate_count = len(immediate_nodes)
+        threshold_count = len(threshold_nodes)
+        ineffective_count = len(ineffective_nodes)
+        full_title = f'{title}\nΔ*(v) = M - M_{{¬v}} | Color range: 0 - p95 ({p95_thresh_ms:.2f}ms)\n' \
+                     f'Immediate: {immediate_count} | Threshold: {threshold_count} | Ineffective: {ineffective_count}'
+        ax.set_title(full_title, fontsize=14, weight='bold', pad=20)
+
+        ax.set_yticks(range(self.config.num_devices))
+        ax.set_yticklabels([f"Device {self.config.num_devices - 1 - i}" for i in range(self.config.num_devices)])
+        ax.set_xlim(-5, makespan_ms * 1.05)
+        ax.set_ylim(-0.5, self.config.num_devices - 0.5)
+        ax.grid(True, alpha=0.2, axis='x', linestyle='--', linewidth=0.5)
+        ax.set_facecolor('#f9fafb')
+
+        if threshold_nodes:
+            sm = ScalarMappable(cmap=cmap, norm=norm)
+            sm.set_array([])
+            divider = make_axes_locatable(ax)
+            cax = divider.append_axes("right", size="2%", pad=0.5)
+            cbar = plt.colorbar(sm, cax=cax)
+            cbar.set_label('Δ* (ms)\n← Easy | Hard →', rotation=270, labelpad=25, fontsize=10)
+            tick_locations = np.linspace(norm.vmin, norm.vmax, 6)
+            tick_labels = [f'{np.expm1(loc):.2f}' for loc in tick_locations]
+            tick_labels[-1] = f'{p95_thresh_ms:.2f}+'
+            cbar.set_ticks(tick_locations)
+            cbar.set_ticklabels(tick_labels)
+            cbar.ax.tick_params(labelsize=9)
+
+        plt.tight_layout()
+        plt.savefig(filename, dpi=300, bbox_inches='tight', facecolor='white')
+        plt.close()
